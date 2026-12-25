@@ -10,6 +10,7 @@ import { restrictToOwner } from './file-permissions.js';
 
 const MAGIC = Buffer.from('FAPIBK1\0');
 const DEFAULT_INTERVAL_MS = 5 * 60 * 1000;
+const CHANGE_DEBOUNCE_MS = 30 * 1000;
 const FETCH_TIMEOUT_MS = 30 * 1000;
 const PLACEHOLDER_KEY = 'replace-with-64-char-hex';
 
@@ -277,6 +278,7 @@ async function writeFileAtomic(target: string, payload: Buffer): Promise<void> {
 // appears at the target later.
 let bootedWithoutBackup = false;
 let lastUploadedSha256: string | null = null;
+let lastUploadedDbSha256: string | null = null;
 
 const sha256 = (buf: Buffer) => crypto.createHash('sha256').update(buf).digest('hex');
 
@@ -284,6 +286,7 @@ const sha256 = (buf: Buffer) => crypto.createHash('sha256').update(buf).digest('
 export function _resetDbBackupStateForTesting(): void {
   bootedWithoutBackup = false;
   lastUploadedSha256 = null;
+  lastUploadedDbSha256 = null;
 }
 
 export async function restoreDbBackupIfNeeded(dbPath = getDefaultDbPath()): Promise<DbBackupResult> {
@@ -344,20 +347,72 @@ export async function backupDbNow(db: Db, dbPath = getDefaultDbPath()): Promise<
   }
 
   const plain = fs.readFileSync(dbPath);
+  const dbSha256 = sha256(plain);
+  if (dbSha256 === lastUploadedDbSha256) {
+    return { ok: true, target, bytes: plain.length, skipped: 'database unchanged' };
+  }
+
   const payload = encryptBackup(gzipSync(plain));
   await writeTarget(target, payload);
   lastUploadedSha256 = sha256(payload);
+  lastUploadedDbSha256 = dbSha256;
   console.log(`[db-backup] uploaded ${plain.length} bytes to ${target}`);
   return { ok: true, target, bytes: plain.length };
 }
 
 export function startDbBackupPump(db: Db, scheduler: Scheduler, dbPath = getDefaultDbPath()): (() => void) | null {
   if (!backupTarget()) return null;
-  const run = () => {
-    void backupDbNow(db, dbPath).catch(err => {
-      console.warn(`[db-backup] ${err instanceof Error ? err.message : err}`);
-    });
+
+  let inFlight: Promise<void> | null = null;
+  const run = (): Promise<void> => {
+    if (inFlight) return inFlight;
+    inFlight = backupDbNow(db, dbPath)
+      .then(() => undefined)
+      .catch(err => {
+        console.warn(`[db-backup] ${err instanceof Error ? err.message : err}`);
+      })
+      .finally(() => { inFlight = null; });
+    return inFlight;
   };
-  run();
-  return scheduler.every(backupIntervalMs(), run);
+
+  // The timer is a safety net in case a filesystem event is missed. The
+  // database hash check inside backupDbNow means this tick does not upload
+  // anything when the contents have not changed.
+  const stopPeriodic = scheduler.every(backupIntervalMs(), run);
+
+  // SQLite in WAL mode writes most commits to the -wal sidecar. Watch the
+  // containing directory so both the main DB and its sidecars are observed.
+  // A short debounce coalesces bursts of writes into one remote commit.
+  let stopDebounce: (() => void) | null = null;
+  let watcher: ReturnType<typeof fs.watch> | null = null;
+  try {
+    const directory = path.dirname(path.resolve(dbPath));
+    const dbName = path.basename(dbPath);
+    watcher = fs.watch(directory, (_event, filename) => {
+      if (filename !== null) {
+        const changedName = filename.toString();
+        if (changedName !== dbName && changedName !== `${dbName}-wal` && changedName !== `${dbName}-shm`) return;
+      }
+      stopDebounce?.();
+      stopDebounce = scheduler.after(CHANGE_DEBOUNCE_MS, () => {
+        stopDebounce = null;
+        return run();
+      });
+    });
+    watcher.on('error', err => {
+      console.warn(`[db-backup] database change watcher unavailable: ${err.message}; periodic backup remains enabled`);
+    });
+  } catch (err) {
+    console.warn(`[db-backup] could not watch database changes: ${err instanceof Error ? err.message : err}; periodic backup remains enabled`);
+  }
+
+  // Always make an initial copy at startup; subsequent copies are event-driven
+  // and guarded by a plaintext database hash.
+  void run();
+
+  return () => {
+    stopDebounce?.();
+    stopPeriodic();
+    watcher?.close();
+  };
 }
