@@ -364,14 +364,26 @@ export function startDbBackupPump(db: Db, scheduler: Scheduler, dbPath = getDefa
   if (!backupTarget()) return null;
 
   let inFlight: Promise<void> | null = null;
+  let rerunRequested = false;
   const run = (): Promise<void> => {
-    if (inFlight) return inFlight;
+    if (inFlight) {
+      // Do not lose a change event that arrives during an upload. Queue one
+      // follow-up pass; the database hash will still suppress redundant uploads.
+      rerunRequested = true;
+      return inFlight;
+    }
     inFlight = backupDbNow(db, dbPath)
       .then(() => undefined)
       .catch(err => {
         console.warn(`[db-backup] ${err instanceof Error ? err.message : err}`);
       })
-      .finally(() => { inFlight = null; });
+      .finally(() => {
+        inFlight = null;
+        if (rerunRequested) {
+          rerunRequested = false;
+          void run();
+        }
+      });
     return inFlight;
   };
 
