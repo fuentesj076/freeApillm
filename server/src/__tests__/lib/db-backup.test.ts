@@ -2,9 +2,14 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _renameRetry, _resetDbBackupStateForTesting, backupDbNow, parseHuggingFaceTarget, restoreDbBackupIfNeeded } from '../../lib/db-backup.js';
 import { aclEntries } from '../helpers/acl.js';
+
+// Each test must start without backup hashes left by a previous case.
+beforeEach(() => {
+  _resetDbBackupStateForTesting();
+});
 
 const ORIGINAL_BACKUP_PATH = process.env.FREEAPI_DB_BACKUP_PATH;
 const ORIGINAL_BACKUP_TARGET = process.env.FREEAPI_DB_BACKUP_TARGET;
@@ -29,7 +34,10 @@ function restoreEnv() {
 }
 
 describe('encrypted SQLite backup', () => {
-  afterEach(() => restoreEnv());
+  afterEach(() => {
+    restoreEnv();
+    _resetDbBackupStateForTesting();
+  });
 
   it('backs up and restores a SQLite file from a configured path', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'freeapi-db-backup-'));
@@ -54,6 +62,57 @@ describe('encrypted SQLite backup', () => {
     const restored = new Database(dbPath);
     expect((restored.prepare('SELECT name FROM items').get() as { name: string }).name).toBe('survived');
     restored.close();
+  });
+
+  it('skips the upload when the database contents have not changed', async () => {
+    _resetDbBackupStateForTesting();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'freeapi-db-backup-unchanged-'));
+    const dbPath = path.join(dir, 'freeapi.db');
+    const backupPath = path.join(dir, 'backup.bin');
+    process.env.ENCRYPTION_KEY = 'a'.repeat(64);
+    process.env.FREEAPI_DB_BACKUP_PATH = backupPath;
+
+    const db = new Database(dbPath);
+    db.exec("CREATE TABLE items (name TEXT NOT NULL); INSERT INTO items (name) VALUES ('same')");
+    try {
+      const first = await backupDbNow(db, dbPath);
+      const originalBlob = fs.readFileSync(backupPath);
+      const second = await backupDbNow(db, dbPath);
+
+      expect(first.ok).toBe(true);
+      expect(second.skipped).toBe('database unchanged');
+      expect(fs.readFileSync(backupPath).equals(originalBlob)).toBe(true);
+    } finally {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+      _resetDbBackupStateForTesting();
+    }
+  });
+
+  it('uploads again after a committed database change', async () => {
+    _resetDbBackupStateForTesting();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'freeapi-db-backup-changed-'));
+    const dbPath = path.join(dir, 'freeapi.db');
+    const backupPath = path.join(dir, 'backup.bin');
+    process.env.ENCRYPTION_KEY = 'a'.repeat(64);
+    process.env.FREEAPI_DB_BACKUP_PATH = backupPath;
+
+    const db = new Database(dbPath);
+    db.exec("CREATE TABLE items (name TEXT NOT NULL); INSERT INTO items (name) VALUES ('before')");
+    try {
+      await backupDbNow(db, dbPath);
+      const originalBlob = fs.readFileSync(backupPath);
+      db.exec("INSERT INTO items (name) VALUES ('after')");
+      const changed = await backupDbNow(db, dbPath);
+
+      expect(changed.ok).toBe(true);
+      expect(changed.skipped).toBeUndefined();
+      expect(fs.readFileSync(backupPath).equals(originalBlob)).toBe(false);
+    } finally {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+      _resetDbBackupStateForTesting();
+    }
   });
 
   it('never overwrites a backup that appears after a boot that found none', async () => {
@@ -429,6 +488,8 @@ describe('atomic backup file write (#2239)', () => {
     try {
       expect((await backupDbNow(db, dbPath)).ok).toBe(true);
       const good = fs.readFileSync(backupPath);
+      // Force the next call through the atomic writer; the DB hash is unchanged.
+      _resetDbBackupStateForTesting();
       vi.spyOn(_renameRetry, 'delay').mockResolvedValue();
       const rename = vi.spyOn(fs, 'renameSync').mockImplementation((() => {
         throw Object.assign(new Error('EBUSY: resource busy or locked, rename'), { code: 'EBUSY' });
