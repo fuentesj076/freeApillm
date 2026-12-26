@@ -488,6 +488,8 @@ describe('atomic backup file write (#2239)', () => {
     try {
       expect((await backupDbNow(db, dbPath)).ok).toBe(true);
       const good = fs.readFileSync(backupPath);
+      // Force the next call through the atomic writer; the DB hash is unchanged.
+      _resetDbBackupStateForTesting();
       vi.spyOn(_renameRetry, 'delay').mockResolvedValue();
       const rename = vi.spyOn(fs, 'renameSync').mockImplementation((() => {
         throw Object.assign(new Error('EBUSY: resource busy or locked, rename'), { code: 'EBUSY' });
